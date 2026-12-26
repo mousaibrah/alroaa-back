@@ -227,9 +227,12 @@ CREATE TRIGGER trg_lessons_updated_at BEFORE UPDATE ON lessons FOR EACH ROW EXEC
 -- ---------------------------------------------------------------
 -- Exams
 -- ---------------------------------------------------------------
+-- lesson_id NULL: a course (final) exam. Set: the exam of that lesson, which
+-- the learner must pass to open the next lesson.
 CREATE TABLE exams (
     id             SERIAL PRIMARY KEY,
     course_id      INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    lesson_id      INTEGER REFERENCES lessons(id) ON DELETE CASCADE,
     title_en       VARCHAR(255) NOT NULL,
     title_ar       VARCHAR(255) NOT NULL,
     description_en TEXT,
@@ -242,6 +245,10 @@ CREATE TABLE exams (
 );
 
 CREATE INDEX idx_exams_course_id ON exams(course_id);
+CREATE INDEX idx_exams_lesson_id ON exams(lesson_id);
+-- At most one live exam per lesson
+CREATE UNIQUE INDEX ux_exams_one_per_lesson
+    ON exams(lesson_id) WHERE lesson_id IS NOT NULL AND is_deleted = FALSE;
 CREATE TRIGGER trg_exams_updated_at BEFORE UPDATE ON exams FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 CREATE TABLE questions (

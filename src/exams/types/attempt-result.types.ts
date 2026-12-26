@@ -5,6 +5,8 @@ export interface StoredResult {
   examTitleEn: string;
   examTitleAr: string;
   courseId: number;
+  // The lesson of a lesson exam (missing in results stored before lesson exams).
+  lessonId?: number | null;
   passingScore: number;
   questions: ReviewQuestion[];
 }

@@ -54,6 +54,19 @@ export class CreateExamDto {
   durationSec?: number;
 }
 
+// Creating an exam can attach it to one lesson of the course (a lesson exam,
+// which must be passed to open the next lesson). Without it, it is a course
+// (final) exam. The attachment can't be changed later.
+export class CreateCourseExamDto extends CreateExamDto {
+  @ApiPropertyOptional({
+    description:
+      'Attach the exam to this lesson of the course (one exam per lesson)',
+  })
+  @IsOptional()
+  @IsInt()
+  lessonId?: number;
+}
+
 export class OptionInputDto {
   @ApiPropertyOptional({ description: 'Present for an existing option' })
   @IsOptional()

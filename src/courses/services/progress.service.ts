@@ -12,8 +12,8 @@ import {
 } from '../../enrollments/utils/access.util.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import type { UpdateProgressDto } from '../dto/progress.dto.js';
-import { reachedThreshold, unlockedLessonIds } from '../utils/unlock.util.js';
-import { ORDER } from '../../common/constants/ordering.js';
+import { clearedLessonIds, reachedThreshold } from '../utils/unlock.util.js';
+import { loadLearnerGate } from '../utils/lesson-gate.util.js';
 
 @Injectable()
 export class ProgressService {
@@ -71,20 +71,11 @@ export class ProgressService {
       );
     }
 
-    const ordered = await this.orderedLessons(courseId);
-    const done = await this.prisma.lessonProgress.findMany({
-      where: {
-        userId: user.sub,
-        completed: true,
-        isDeleted: false,
-        lessonId: { in: ordered.map((l) => l.id) },
-      },
-      select: { lessonId: true },
-    });
-    const completedIds = new Set(done.map((p) => p.lessonId));
-
-    if (!unlockedLessonIds(ordered, completedIds).has(lessonId)) {
-      throw new ForbiddenException('Complete the previous lesson first');
+    const gate = await loadLearnerGate(this.prisma, courseId, user.sub);
+    if (!gate.unlocked.has(lessonId)) {
+      throw new ForbiddenException(
+        'Complete the previous lesson and pass its exam first',
+      );
     }
 
     const existing = await this.prisma.lessonProgress.findUnique({
@@ -124,8 +115,14 @@ export class ProgressService {
       },
     });
 
-    if (completed) completedIds.add(lessonId);
-    const courseCompleted = ordered.every((l) => completedIds.has(l.id));
+    const { ordered } = gate;
+    if (completed) gate.completed.add(lessonId);
+    const cleared = clearedLessonIds(
+      ordered,
+      gate.completed,
+      gate.passedExamIds,
+    );
+    const courseCompleted = ordered.every((l) => cleared.has(l.id));
     if (newlyCompleted && courseCompleted && enrollment.status === 'active') {
       await this.prisma.enrollment.update({
         where: { id: enrollment.id },
@@ -134,7 +131,10 @@ export class ProgressService {
     }
 
     const index = ordered.findIndex((l) => l.id === lessonId);
-    const next = completed ? ordered[index + 1] : undefined;
+    // The next lesson opens only once this one is cleared: watched, and its
+    // exam (if it has one) passed.
+    const next = cleared.has(lessonId) ? ordered[index + 1] : undefined;
+    const examId = ordered[index]?.examId ?? null;
 
     return {
       lessonId,
@@ -143,23 +143,10 @@ export class ProgressService {
       newlyCompleted,
       // The lesson that is now open to the learner, once this one is done.
       unlockedLessonId: next?.id ?? null,
+      // Watched, but its exam must be passed before the next lesson opens.
+      examRequired: completed && examId !== null && !cleared.has(lessonId),
+      examId,
       courseCompleted,
     };
-  }
-
-  // All lessons of the course in play order.
-  private async orderedLessons(courseId: number) {
-    const sections = await this.prisma.courseSection.findMany({
-      where: { courseId, isDeleted: false },
-      orderBy: ORDER,
-      select: {
-        lessons: {
-          where: { isDeleted: false },
-          orderBy: ORDER,
-          select: { id: true, durationSec: true },
-        },
-      },
-    });
-    return sections.flatMap((s) => s.lessons);
   }
 }

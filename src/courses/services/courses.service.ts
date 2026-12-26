@@ -17,7 +17,7 @@ import { CourseAccessService } from './course-access.service.js';
 import { UserRole } from '../../users/types/user-role.enum.js';
 import { isCoursePaid } from '../../enrollments/utils/access.util.js';
 import { ACTIVE_ENROLLMENT } from '../../enrollments/constants/enrollment.constants.js';
-import { unlockedLessonIds } from '../utils/unlock.util.js';
+import { clearedLessonIds, unlockedLessonIds } from '../utils/unlock.util.js';
 import type {
   CreateCourseDto,
   ListCoursesQueryDto,
@@ -217,7 +217,19 @@ export class CoursesService {
             lessons: {
               where: { isDeleted: false },
               orderBy: ORDER,
-              include: { contentMedia: { select: { status: true } } },
+              include: {
+                contentMedia: { select: { status: true } },
+                // The lesson's exam (summary only, never the questions).
+                exams: {
+                  where: { isDeleted: false },
+                  take: 1,
+                  include: {
+                    _count: {
+                      select: { questions: { where: { isDeleted: false } } },
+                    },
+                  },
+                },
+              },
             },
           },
         },
@@ -251,8 +263,14 @@ export class CoursesService {
       manages || isCoursePaid(course.price, enrollment?.payment?.status);
 
     // Enrolled learners (not the author/admin) get sequential unlocking: a
-    // lesson opens once the one before it is completed.
+    // lesson opens once the one before it is completed and, when that lesson
+    // has an exam, the exam is passed.
     const lessons = course.sections.flatMap((s) => s.lessons);
+    // A lesson exam without questions yet doesn't gate (nor show to learners).
+    const lessonExam = (lesson: (typeof lessons)[number]) => {
+      const exam = lesson.exams[0];
+      return exam && exam._count.questions > 0 ? exam : null;
+    };
     const progressRows = learner
       ? await this.prisma.lessonProgress.findMany({
           where: {
@@ -263,30 +281,25 @@ export class CoursesService {
         })
       : [];
     const progressByLesson = new Map(progressRows.map((p) => [p.lessonId, p]));
-    const unlocked = unlockedLessonIds(
-      lessons,
-      new Set(progressRows.filter((p) => p.completed).map((p) => p.lessonId)),
-    );
-    const isLocked = (lessonId: number) =>
-      hasAccess && !manages && !unlocked.has(lessonId);
 
-    // Exam summaries only: questions and answers are never sent here. Learners
-    // see exams as locked until they are enrolled and every lesson is done.
+    // Course (final) exams only; lesson exams are shown with their lesson.
+    // Summaries only: questions and answers are never sent here.
     const examRows = await this.prisma.exam.findMany({
-      where: { courseId: id, isDeleted: false },
+      where: { courseId: id, isDeleted: false, lessonId: null },
       orderBy: { id: 'asc' },
       include: {
         _count: { select: { questions: { where: { isDeleted: false } } } },
       },
     });
+    const lessonExamIds = lessons.flatMap((l) => l.exams.map((e) => e.id));
     // The learner's own results per exam (none for authors/admins).
     const attemptRows =
-      learner && examRows.length > 0
+      learner && examRows.length + lessonExamIds.length > 0
         ? await this.prisma.examAttempt.findMany({
             where: {
               userId: learner.sub,
               isDeleted: false,
-              examId: { in: examRows.map((e) => e.id) },
+              examId: { in: [...examRows.map((e) => e.id), ...lessonExamIds] },
             },
             orderBy: { id: 'desc' },
             select: {
@@ -299,10 +312,61 @@ export class CoursesService {
             },
           })
         : [];
-    const allLessonsDone = lessons.every(
-      (l) => progressByLesson.get(l.id)?.completed,
+    const attemptsOf = (examId: number) =>
+      attemptRows.filter((a) => a.examId === examId);
+    const passedExamIds = new Set(
+      attemptRows
+        .filter((a) => a.passed === true && a.status === 'submitted')
+        .map((a) => a.examId),
     );
-    const examsLocked = !manages && (!hasAccess || !paid || !allLessonsDone);
+
+    const ordered = lessons.map((l) => ({
+      id: l.id,
+      durationSec: l.durationSec,
+      examId: lessonExam(l)?.id ?? null,
+    }));
+    const cleared = clearedLessonIds(
+      ordered,
+      new Set(progressRows.filter((p) => p.completed).map((p) => p.lessonId)),
+      passedExamIds,
+    );
+    const unlocked = unlockedLessonIds(ordered, cleared);
+    const isLocked = (lessonId: number) =>
+      hasAccess && !manages && !unlocked.has(lessonId);
+
+    // Learners see the final exams as locked until they are enrolled and every
+    // lesson is cleared (watched, and its exam passed).
+    const allLessonsCleared = lessons.every((l) => cleared.has(l.id));
+    const examsLocked = !manages && (!hasAccess || !paid || !allLessonsCleared);
+
+    const examSummary = (exam: (typeof examRows)[number]) => ({
+      id: exam.id,
+      titleEn: exam.titleEn,
+      titleAr: exam.titleAr,
+      descriptionEn: exam.descriptionEn,
+      descriptionAr: exam.descriptionAr,
+      passingScore: Number(exam.passingScore),
+      durationSec: exam.durationSec,
+      questionCount: exam._count.questions,
+      ...examResults(attemptsOf(exam.id)),
+    });
+
+    // The exam of one lesson: open once the lesson is watched (and paid for,
+    // unless it is a free lesson); failing it means watching the lesson again.
+    const lessonExamView = (lesson: (typeof lessons)[number]) => {
+      const exam = manages ? lesson.exams[0] : lessonExam(lesson);
+      if (!exam) return null;
+      const completed = progressByLesson.get(lesson.id)?.completed ?? false;
+      return {
+        ...examSummary(exam),
+        locked:
+          !manages &&
+          (!hasAccess ||
+            isLocked(lesson.id) ||
+            (!paid && !lesson.isPreview) ||
+            !completed),
+      };
+    };
 
     return {
       ...this.present(course),
@@ -313,16 +377,8 @@ export class CoursesService {
         ? { id: enrollment.id, status: enrollment.status }
         : null,
       exams: examRows.map((exam) => ({
-        id: exam.id,
-        titleEn: exam.titleEn,
-        titleAr: exam.titleAr,
-        descriptionEn: exam.descriptionEn,
-        descriptionAr: exam.descriptionAr,
-        passingScore: Number(exam.passingScore),
-        durationSec: exam.durationSec,
-        questionCount: exam._count.questions,
+        ...examSummary(exam),
         locked: examsLocked,
-        ...examResults(attemptRows.filter((a) => a.examId === exam.id)),
       })),
       sections: course.sections.map((section) => ({
         id: section.id,
@@ -344,6 +400,8 @@ export class CoursesService {
           progressSec: progressByLesson.get(lesson.id)?.progressSec ?? 0,
           completed: progressByLesson.get(lesson.id)?.completed ?? false,
           locked: isLocked(lesson.id),
+          // Its exam, or null. Passing it opens the next lesson.
+          exam: lessonExamView(lesson),
           // Open to the learner, but only after paying.
           paymentRequired: hasAccess && !paid && !lesson.isPreview,
           // The learner may watch it now (the player then asks for a signed,

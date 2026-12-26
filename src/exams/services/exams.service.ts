@@ -1,12 +1,14 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import type { JwtPayload } from '../../auth/types/jwt-payload.js';
 import { CourseAccessService } from '../../courses/services/course-access.service.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
-import type { CreateExamDto, SaveExamDto } from '../dto/exam.dto.js';
+import type { CreateCourseExamDto, SaveExamDto } from '../dto/exam.dto.js';
+import { LIVE_EXAM_WHERE } from '../../courses/utils/lesson-gate.util.js';
 import { validateExam } from '../utils/exam-validation.js';
 import { ORDER } from '../../common/constants/ordering.js';
 
@@ -19,11 +21,13 @@ export class ExamsService {
 
   async listForCourse(courseId: number, user: JwtPayload) {
     await this.access.courseForManage(courseId, user);
+    // The exams of deleted lessons are left out.
     const exams = await this.prisma.exam.findMany({
-      where: { courseId, isDeleted: false },
+      where: { courseId, ...LIVE_EXAM_WHERE },
       orderBy: { id: 'asc' },
       include: {
         questions: { where: { isDeleted: false }, select: { id: true } },
+        lesson: { select: { titleEn: true, titleAr: true } },
       },
     });
     return exams.map((exam) => ({
@@ -35,23 +39,59 @@ export class ExamsService {
       passingScore: Number(exam.passingScore),
       durationSec: exam.durationSec,
       questionCount: exam.questions.length,
+      // null for a course (final) exam.
+      lessonId: exam.lessonId,
+      lessonTitleEn: exam.lesson?.titleEn ?? null,
+      lessonTitleAr: exam.lesson?.titleAr ?? null,
     }));
   }
 
-  async create(courseId: number, user: JwtPayload, dto: CreateExamDto) {
+  async create(courseId: number, user: JwtPayload, dto: CreateCourseExamDto) {
     await this.access.courseForManage(courseId, user);
-    const exam = await this.prisma.exam.create({
-      data: {
-        courseId,
-        titleEn: dto.titleEn,
-        titleAr: dto.titleAr,
-        descriptionEn: dto.descriptionEn,
-        descriptionAr: dto.descriptionAr,
-        passingScore: dto.passingScore ?? 0,
-        durationSec: dto.durationSec,
+    if (dto.lessonId !== undefined) {
+      await this.assertLessonFree(courseId, dto.lessonId);
+    }
+    try {
+      const exam = await this.prisma.exam.create({
+        data: {
+          courseId,
+          lessonId: dto.lessonId ?? null,
+          titleEn: dto.titleEn,
+          titleAr: dto.titleAr,
+          descriptionEn: dto.descriptionEn,
+          descriptionAr: dto.descriptionAr,
+          passingScore: dto.passingScore ?? 0,
+          durationSec: dto.durationSec,
+        },
+      });
+      return this.load(exam.id);
+    } catch (error) {
+      // Two simultaneous creates for one lesson: the unique index lets one win.
+      if ((error as { code?: string }).code === 'P2002') {
+        throw new ConflictException('This lesson already has an exam');
+      }
+      throw error;
+    }
+  }
+
+  // The lesson belongs to this course and has no exam yet.
+  private async assertLessonFree(courseId: number, lessonId: number) {
+    const lesson = await this.prisma.lesson.findFirst({
+      where: {
+        id: lessonId,
+        isDeleted: false,
+        section: { courseId, isDeleted: false },
+      },
+      select: {
+        exams: { where: { isDeleted: false }, select: { id: true } },
       },
     });
-    return this.load(exam.id);
+    if (!lesson) {
+      throw new BadRequestException('The lesson is not part of this course');
+    }
+    if (lesson.exams.length > 0) {
+      throw new ConflictException('This lesson already has an exam');
+    }
   }
 
   // Full exam including the correct answers: management view only.
@@ -197,6 +237,7 @@ export class ExamsService {
     return {
       id: exam.id,
       courseId: exam.courseId,
+      lessonId: exam.lessonId,
       titleEn: exam.titleEn,
       titleAr: exam.titleAr,
       descriptionEn: exam.descriptionEn,

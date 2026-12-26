@@ -16,8 +16,7 @@ import { resolveLessonContent } from '../../media/utils/lesson-content.util.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { CourseAccessService } from './course-access.service.js';
 import { PlaybackUrlService } from './playback-url.service.js';
-import { unlockedLessonIds } from '../utils/unlock.util.js';
-import { ORDER } from '../../common/constants/ordering.js';
+import { loadLearnerGate } from '../utils/lesson-gate.util.js';
 
 const MEDIA_SELECT = {
   id: true,
@@ -30,7 +29,7 @@ const MEDIA_SELECT = {
 
 // Decides who may watch a lesson and hands out the short-lived video URL. The
 // rules are the same as on the course page: enrolled, paid (or a free preview)
-// and not locked behind an unfinished lesson. Authors and admins always may.
+// and not locked behind an unfinished lesson or an unpassed lesson exam. Authors and admins always may.
 @Injectable()
 export class PlaybackService {
   constructor(
@@ -112,30 +111,11 @@ export class PlaybackService {
       );
     }
 
-    const sections = await this.prisma.courseSection.findMany({
-      where: { courseId, isDeleted: false },
-      orderBy: ORDER,
-      select: {
-        lessons: {
-          where: { isDeleted: false },
-          orderBy: ORDER,
-          select: { id: true, durationSec: true },
-        },
-      },
-    });
-    const ordered = sections.flatMap((s) => s.lessons);
-    const done = await this.prisma.lessonProgress.findMany({
-      where: {
-        userId: user.sub,
-        completed: true,
-        isDeleted: false,
-        lessonId: { in: ordered.map((l) => l.id) },
-      },
-      select: { lessonId: true },
-    });
-    const completed = new Set(done.map((p) => p.lessonId));
-    if (!unlockedLessonIds(ordered, completed).has(lesson.id)) {
-      throw new ForbiddenException('Complete the previous lesson first');
+    const gate = await loadLearnerGate(this.prisma, courseId, user.sub);
+    if (!gate.unlocked.has(lesson.id)) {
+      throw new ForbiddenException(
+        'Complete the previous lesson and pass its exam first',
+      );
     }
   }
 }

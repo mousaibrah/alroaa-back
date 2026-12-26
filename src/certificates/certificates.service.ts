@@ -2,6 +2,7 @@ import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/commo
 import type { JwtPayload } from '../auth/types/jwt-payload.js';
 import type { Certificate } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { LIVE_EXAM_WHERE } from '../courses/utils/lesson-gate.util.js';
 import { generateCertificateCode, normalizeCertificateCode } from './utils/code.util.js';
 
 const MAX_CODE_ATTEMPTS = 5;
@@ -11,14 +12,20 @@ export class CertificatesService {
 	constructor(private readonly prisma: PrismaService) {}
 
 	// Issues the certificate once the learner has passed every exam of the
-	// course. Safe to call again: it returns the existing one, or null while the
-	// course is not finished yet.
+	// course, lesson exams included. Safe to call again: it returns the
+	// existing one, or null while the course is not finished yet.
 	async issueIfEarned(userId: number, courseId: number, attemptId?: number): Promise<Certificate | null> {
 		const existing = await this.find(userId, courseId);
 		if (existing) return existing;
 
+		// Course exams and the exams of the lessons still in the course. A lesson
+		// exam without questions can't be taken, so it isn't required.
 		const exams = await this.prisma.exam.findMany({
-			where: { courseId, isDeleted: false },
+			where: {
+				courseId,
+				...LIVE_EXAM_WHERE,
+				NOT: { lessonId: { not: null }, questions: { none: { isDeleted: false } } },
+			},
 			select: { id: true },
 		});
 		if (exams.length === 0) return null;

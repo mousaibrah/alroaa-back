@@ -15,7 +15,7 @@ import { CurrentUser } from '../../auth/decorators/current-user.decorator.js';
 import { RequirePermissions } from '../../auth/decorators/require-permissions.decorator.js';
 import type { JwtPayload } from '../../auth/types/jwt-payload.js';
 import { Permission } from '../../auth/constants/permissions.js';
-import { CreateExamDto, SaveExamDto } from '../dto/exam.dto.js';
+import { CreateCourseExamDto, SaveExamDto } from '../dto/exam.dto.js';
 import { ExamsService } from '../services/exams.service.js';
 
 @ApiTags('Exams')
@@ -35,11 +35,15 @@ export class ExamsController {
   }
 
   @Post('courses/:courseId/exams')
-  @ApiOperation({ summary: 'Create an empty exam in a course' })
+  @ApiOperation({
+    summary: 'Create an empty exam in a course',
+    description:
+      'With lessonId it is the exam of that lesson: learners must pass it to open the next lesson, and failing it means watching the lesson again. 409 when the lesson already has an exam.',
+  })
   create(
     @CurrentUser() user: JwtPayload,
     @Param('courseId', ParseIntPipe) courseId: number,
-    @Body() dto: CreateExamDto,
+    @Body() dto: CreateCourseExamDto,
   ) {
     return this.exams.create(courseId, user, dto);
   }

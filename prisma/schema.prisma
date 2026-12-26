@@ -252,6 +252,8 @@ model Lesson {
   contentMedia   Media?        @relation("LessonMedia", fields: [contentMediaId], references: [id], onDelete: SetNull)
 
   progress LessonProgress[]
+  // The lesson's exam (at most one live one: a partial unique index in SQL).
+  exams    Exam[]
 
   @@index([sectionId], map: "idx_lessons_section_id")
   @@index([contentMediaId], map: "idx_lessons_content_media_id")
@@ -261,9 +263,13 @@ model Lesson {
 // ---------------------------------------------------------------
 // Exams
 // ---------------------------------------------------------------
+// A course exam (lessonId null: the final exam, open once every lesson is
+// done) or the exam of one lesson (lessonId set: it must be passed to open the
+// next lesson).
 model Exam {
   id            Int      @id @default(autoincrement())
   courseId      Int      @map("course_id")
+  lessonId      Int?     @map("lesson_id")
   titleEn       String   @map("title_en") @db.VarChar(255)
   titleAr       String   @map("title_ar") @db.VarChar(255)
   descriptionEn String?  @map("description_en")
@@ -274,11 +280,13 @@ model Exam {
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt     DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
   course        Course   @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  lesson        Lesson?  @relation(fields: [lessonId], references: [id], onDelete: Cascade)
 
   questions Question[]
   attempts  ExamAttempt[]
 
   @@index([courseId], map: "idx_exams_course_id")
+  @@index([lessonId], map: "idx_exams_lesson_id")
   @@map("exams")
 }
 

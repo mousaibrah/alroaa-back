@@ -10,6 +10,7 @@ import { gradeExam, hasPassed, normalizeAnswers } from '../utils/grading.js';
 import type { Graded, GradableQuestion } from '../types/grading.types.js';
 import { ORDER } from '../../common/constants/ordering.js';
 import { GRACE_MS } from '../constants/attempt.constants.js';
+import { loadLearnerGate } from '../../courses/utils/lesson-gate.util.js';
 import type { StoredResult } from '../types/attempt-result.types.js';
 
 @Injectable()
@@ -27,15 +28,38 @@ export class AttemptsService {
 				isDeleted: false,
 				course: { isDeleted: false, status: 'published' },
 			},
-			include: { course: { select: { id: true, price: true } } },
+			include: {
+				course: { select: { id: true, price: true } },
+				lesson: {
+					select: {
+						id: true,
+						isPreview: true,
+						isDeleted: true,
+						section: { select: { isDeleted: true } },
+					},
+				},
+			},
 		});
-		if (!exam) throw new NotFoundException('Exam not found');
-		await this.assertEligible(exam.course, user);
+		if (!exam || (exam.lesson && (exam.lesson.isDeleted || exam.lesson.section.isDeleted))) {
+			throw new NotFoundException('Exam not found');
+		}
 
 		const active = await this.findActive(examId, user.sub);
+		// An unfinished attempt can always be resumed: the lesson stays watched
+		// while it runs.
 		if (active) {
-			if (!this.isOverdue(active)) return this.takingView(active);
+			if (!this.isOverdue(active)) {
+				await this.assertEnrolledAndPaid(exam.course, user, exam.lesson?.isPreview ?? false);
+				return this.takingView(active);
+			}
+			// Closed first: an expired lesson exam counts as a fail, which sends
+			// the learner back to the lesson before the checks below.
 			await this.finalize(active, 'expired', new Map());
+		}
+		if (exam.lesson) {
+			await this.assertLessonExamEligible(exam.id, exam.course, exam.lesson, user);
+		} else {
+			await this.assertCourseExamEligible(exam.course, user);
 		}
 
 		const questionCount = await this.prisma.question.count({
@@ -105,8 +129,9 @@ export class AttemptsService {
 
 	// ---- rules
 
-	// Same gate the course page shows: enrolled, paid, every lesson completed.
-	private async assertEligible(course: { id: number; price: unknown }, user: JwtPayload) {
+	// Enrolled, and paid unless the course is free (or, for a lesson exam, the
+	// lesson is a free preview).
+	private async assertEnrolledAndPaid(course: { id: number; price: unknown }, user: JwtPayload, freeLesson = false) {
 		const enrollment = await this.prisma.enrollment.findFirst({
 			where: {
 				userId: user.sub,
@@ -117,28 +142,67 @@ export class AttemptsService {
 			include: { payment: { select: { status: true } } },
 		});
 		if (!enrollment) throw new ForbiddenException('You are not enrolled');
-		if (!isCoursePaid(course.price, enrollment.payment?.status)) {
+		if (!freeLesson && !isCoursePaid(course.price, enrollment.payment?.status)) {
 			throw new ForbiddenException('Payment is required to take this exam');
 		}
-		const lessonIds = (
-			await this.prisma.lesson.findMany({
-				where: {
-					isDeleted: false,
-					section: { courseId: course.id, isDeleted: false },
-				},
-				select: { id: true },
-			})
-		).map((l) => l.id);
-		const done = await this.prisma.lessonProgress.count({
-			where: {
-				userId: user.sub,
-				completed: true,
-				isDeleted: false,
-				lessonId: { in: lessonIds },
-			},
-		});
-		if (done < lessonIds.length) {
-			throw new ForbiddenException('Complete all lessons first');
+	}
+
+	// The final exam: the same gate the course page shows. Every lesson must be
+	// cleared (watched, and its exam passed).
+	private async assertCourseExamEligible(course: { id: number; price: unknown }, user: JwtPayload) {
+		await this.assertEnrolledAndPaid(course, user);
+		const gate = await loadLearnerGate(this.prisma, course.id, user.sub);
+		if (gate.ordered.some((l) => !gate.cleared.has(l.id))) {
+			throw new ForbiddenException('Complete all lessons and pass their exams first');
+		}
+	}
+
+	// A lesson exam: the lesson is open to the learner and watched to the end.
+	// Failing it resets the lesson, so it has to be watched again before the
+	// next try. Once passed it can't be taken again (the next lessons are open).
+	private async assertLessonExamEligible(
+		examId: number,
+		course: { id: number; price: unknown },
+		lesson: { id: number; isPreview: boolean },
+		user: JwtPayload,
+	) {
+		await this.assertEnrolledAndPaid(course, user, lesson.isPreview);
+		const gate = await loadLearnerGate(this.prisma, course.id, user.sub);
+		if (gate.passedExamIds.has(examId)) {
+			throw new ConflictException({
+				statusCode: 409,
+				code: 'EXAM_ALREADY_PASSED',
+				message: 'You already passed this lesson exam',
+			});
+		}
+		if (!gate.unlocked.has(lesson.id)) {
+			throw new ForbiddenException('Complete the previous lesson and pass its exam first');
+		}
+		if (!gate.completed.has(lesson.id)) {
+			throw new ForbiddenException({
+				statusCode: 403,
+				code: 'LESSON_NOT_WATCHED',
+				message: 'Watch the lesson to the end before taking its exam',
+			});
+		}
+	}
+
+	// After a lesson exam: a fail sends the learner back to watch the lesson
+	// again; a pass may finish the course.
+	private async afterLessonExam(lessonId: number, courseId: number, userId: number, passed: boolean) {
+		if (!passed) {
+			await this.prisma.lessonProgress.updateMany({
+				where: { userId, lessonId },
+				data: { completed: false, progressSec: 0, completedAt: null },
+			});
+			return;
+		}
+		const gate = await loadLearnerGate(this.prisma, courseId, userId);
+		if (gate.ordered.every((l) => gate.cleared.has(l.id))) {
+			await this.prisma.enrollment.updateMany({
+				where: { userId, courseId, isDeleted: false, status: 'active' },
+				data: { status: 'completed', completedAt: new Date() },
+			});
 		}
 	}
 
@@ -160,31 +224,38 @@ export class AttemptsService {
 				titleEn: true,
 				titleAr: true,
 				courseId: true,
+				lessonId: true,
 				passingScore: true,
 			},
 		});
 		const questions = await this.loadQuestions(attempt.examId);
 		const graded: Graded = gradeExam(questions, selected);
 		const passingScore = Number(exam.passingScore);
+		const passed = status === 'submitted' && hasPassed(graded.score, passingScore);
 		const result: StoredResult = {
 			examTitleEn: exam.titleEn,
 			examTitleAr: exam.titleAr,
 			courseId: exam.courseId,
+			lessonId: exam.lessonId,
 			passingScore,
 			questions: graded.questions,
 		};
-		await this.prisma.examAttempt.updateMany({
+		const claimed = await this.prisma.examAttempt.updateMany({
 			where: { id: attempt.id, status: 'in_progress' },
 			data: {
 				status,
 				submittedAt: new Date(),
 				score: graded.score,
 				maxScore: graded.maxScore,
-				passed: hasPassed(graded.score, passingScore),
+				passed,
 				answers: (dto?.answers ?? []) as unknown as Prisma.InputJsonValue,
 				result: result as unknown as Prisma.InputJsonValue,
 			},
 		});
+		// Only the request that closed the attempt applies its consequences.
+		if (claimed.count === 1 && exam.lessonId !== null) {
+			await this.afterLessonExam(exam.lessonId, exam.courseId, attempt.userId, passed);
+		}
 		return this.prisma.examAttempt.findUniqueOrThrow({
 			where: { id: attempt.id },
 		});
@@ -234,6 +305,7 @@ export class AttemptsService {
 				titleEn: true,
 				titleAr: true,
 				courseId: true,
+				lessonId: true,
 				passingScore: true,
 			},
 		});
@@ -243,6 +315,8 @@ export class AttemptsService {
 			status: attempt.status,
 			examId: exam.id,
 			courseId: exam.courseId,
+			// Set for a lesson exam, null for a course (final) exam.
+			lessonId: exam.lessonId,
 			examTitleEn: exam.titleEn,
 			examTitleAr: exam.titleAr,
 			passingScore: Number(exam.passingScore),
@@ -275,6 +349,8 @@ export class AttemptsService {
 			status: attempt.status,
 			examId: attempt.examId,
 			courseId: result.courseId,
+			// Set for a lesson exam: a fail means watching that lesson again.
+			lessonId: result.lessonId ?? null,
 			examTitleEn: result.examTitleEn,
 			examTitleAr: result.examTitleAr,
 			passingScore: result.passingScore,
